@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Face-Controlled 3D Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000000; }
+        #video { position: fixed; top: 0; left: 0; width: 640px; height: 480px; display: none; } /* Hidden video for MediaPipe input */
+        #info {
+            position: absolute; top: 10px; left: 10px; color: white;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+            background: rgba(0,0,0,0.7); padding: 10px; border-radius: 8px;
+            font-size: 14px; line-height: 1.5;
+        }
+        #info strong { color: #00ffff; }
+        #instructions { margin-top: 10px; border-top: 1px solid rgba(255,255,255,0.2); padding-top: 10px; font-size: 12px; }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.13.0/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/face_mesh.min.js"></script>
+</head>
+<body>
+    <video id="video" playsinline></video>
+    <div id="info">
+        Status: <strong id="face-status">Initializing...</strong><br>
+        Expression: <strong id="expression-status">Neutral</strong>
+        <div id="instructions">
+            **Interaction:**<br>
+            - Look into the camera.<br>
+            - Open your mouth wide to trigger **Expansion** and **Color Change**.
+        </div>
+    </div>
+
+    <script>
+        // --- THREE.JS GLOBALS ---
+        let scene, camera, renderer, particles;
+        // Face Mesh uses 468 landmarks. We use a subset or interpolate between them.
+        const FACE_MESH_POINTS = 468; 
+        const particleCount = FACE_MESH_POINTS * 3; // Use 3 particles per landmark for density
+        const positions = new Float32Array(particleCount * 3);
+        const colors = new Float32Array(particleCount * 3);
+
+        // --- INTERACTION GLOBALS ---
+        let faceMeshModel;
+        let video;
+        let faceCenter = new THREE.Vector3(0, 0, 0); 
+        let currentExpression = 'Neutral';
+        let mouthOpenness = 0; // Value between 0 and 1 for expression intensity
+
+        // Color templates
+        const colorTemplates = {
+            neutral: new THREE.Color(0x00ff7f), // Jarvis-like Green
+            surprise: new THREE.Color(0xff66cc), // Pink/Purple for surprise
+        };
+
+        // --- CORE FUNCTIONS ---
+
+        function initThree() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 150;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            document.body.appendChild(renderer.domElement);
+
+            // Initialize Particle Attributes
+            for (let i = 0; i < particleCount; i++) {
+                // Initialize in a sphere for starting animation
+                positions[i * 3 + 0] = (Math.random() - 0.5) * 100;
+                positions[i * 3 + 1] = (Math.random() - 0.5) * 100;
+                positions[i * 3 + 2] = (Math.random() - 0.5) * 100;
+                
+                // Initial color
+                colors[i * 3 + 0] = 1.0; colors[i * 3 + 1] = 1.0; colors[i * 3 + 2] = 1.0;
+            }
+
+            // Geometry and Material
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            
+            const material = new THREE.PointsMaterial({
+                size: 2.0,
+                vertexColors: true,
+                transparent: true,
+                opacity: 0.9,
+                blending: THREE.AdditiveBlending,
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            window.addEventListener('resize', onWindowResize, false);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- ANIMATION LOOP ---
+
+        function updateParticles() {
+            const positionsArray = particles.geometry.attributes.position.array;
+            const colorsArray = particles.geometry.attributes.color.array;
+            const time = Date.now() * 0.0005;
+            
+            // Determine target color based on expression
+            const targetColor = mouthOpenness > 0.5 ? colorTemplates.surprise : colorTemplates.neutral;
+            const expansionFactor = mouthOpenness * 20; // Scale expansion by mouth openness
+
+            for (let i = 0; i < particleCount; i++) {
+                const i3 = i * 3;
+                
+                let targetPos;
+                
+                // 1. Template Target Position
+                if (currentExpression === 'FaceMesh') {
+                    // Map particle index back to the face mesh landmark index
+                    const landmarkIndex = Math.floor(i / 3); 
+                    
+                    // The position is set directly by MediaPipe in onResults
+                    targetPos = new THREE.Vector3(positionsArray[i3], positionsArray[i3 + 1], positionsArray[i3 + 2]);
+
+                } else { // Default Scatter state
+                    // Gentle motion if no face is detected
+                    targetPos = new THREE.Vector3(
+                        Math.sin(time * 2 + i) * 50,
+                        Math.cos(time * 3 + i) * 50,
+                        Math.sin(time * 4 + i) * 50
+                    );
+                }
+
+                // 2. Expression-based Expansion (Repulsion from face center)
+                const particleWorldPos = new THREE.Vector3(positionsArray[i3], positionsArray[i3 + 1], positionsArray[i3 + 2]);
+                const distanceToCenter = particleWorldPos.distanceTo(faceCenter);
+                
+                if (distanceToCenter < 100 && mouthOpenness > 0.1) { 
+                    // Push particles away from the center of the face
+                    const direction = particleWorldPos.clone().sub(faceCenter).normalize();
+                    const force = (100 - distanceToCenter) * 0.005 * expansionFactor;
+                    
+                    positionsArray[i3 + 0] += direction.x * force;
+                    positionsArray[i3 + 1] += direction.y * force;
+                    positionsArray[i3 + 2] += direction.z * force;
+                }
+                
+                // 3. Interpolate Color
+                colorsArray[i3 + 0] += (targetColor.r - colorsArray[i3 + 0]) * 0.1;
+                colorsArray[i3 + 1] += (targetColor.g - colorsArray[i3 + 1]) * 0.1;
+                colorsArray[i3 + 2] += (targetColor.b - colorsArray[i3 + 2]) * 0.1;
+
+            }
+
+            particles.geometry.attributes.position.needsUpdate = true;
+            particles.geometry.attributes.color.needsUpdate = true;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            updateParticles();
+            renderer.render(scene, camera);
+        }
+
+        // --- MEDIA PIPE FACE MESH TRACKING ---
+
+        async function setupFaceTracking() {
+            video = document.getElementById('video');
+
+            // 1. Get Webcam Access
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            video.srcObject = stream;
+            
+            await new Promise(resolve => {
+                video.onloadedmetadata = resolve;
+            });
+            video.play();
+            
+            // 2. Initialize MediaPipe Face Mesh model 
+            faceMeshModel = new FaceMesh({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4/${file}`;
+            }});
+
+            faceMeshModel.setOptions({
+                maxNumFaces: 1,
+                refineLandmarks: true,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            faceMeshModel.onResults(onResults);
+
+            // Start tracking loop
+            sendVideoToModel();
+        }
+
+        async function sendVideoToModel() {
+            if (faceMeshModel && video.videoWidth && video.videoHeight) {
+                await faceMeshModel.send({image: video});
+            }
+            requestAnimationFrame(sendVideoToModel);
+        }
+
+        // --- EXPRESSION AND LANDMARK PROCESSING ---
+
+        function onResults(results) {
+            const faceStatus = document.getElementById('face-status');
+            const expressionStatus = document.getElementById('expression-status');
+            
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                faceStatus.textContent = "DETECTED";
+                currentExpression = 'FaceMesh';
+                const landmarks = results.multiFaceLandmarks[0];
+                const positionsArray = particles.geometry.attributes.position.array;
+                
+                // 1. Map Landmarks to Particle Positions
+                // We scale the normalized landmarks (0 to 1) to a suitable 3D range
+                const scale = 300; // Determines the size of the projected face
+                
+                // Use the nose tip (index 1) as a rough center point for depth calibration
+                const noseTip = landmarks[1];
+                const baseZ = (noseTip.z * 100) + 50; 
+
+                // Calculate the particle positions based on the face mesh data
+                landmarks.forEach((landmark, index) => {
+                    // Each landmark is associated with 3 particles for density
+                    for(let j = 0; j < 3; j++) {
+                        const i = index * 3 + j;
+                        const i3 = i * 3;
+
+                        // Convert normalized (0 to 1) coordinates to 3D world space
+                        // X is inverted screen space, Y is inverted, Z is relative depth
+                        let x = (landmark.x - 0.5) * -scale; 
+                        let y = (landmark.y - 0.5) * -scale; 
+                        let z = (landmark.z * scale * 0.5) + baseZ; 
+                        
+                        // Add a small random offset for particle density (not a single point)
+                        x += (Math.random() - 0.5) * 5;
+                        y += (Math.random() - 0.5) * 5;
+                        z += (Math.random() - 0.5) * 5;
+
+                        // Update positions directly. The animation loop will handle interpolation.
+                        positionsArray[i3 + 0] = x;
+                        positionsArray[i3 + 1] = y;
+                        positionsArray[i3 + 2] = z;
+                    }
+                });
+                
+                // 2. Expression Recognition (Mouth Openness)
+                // Use the distance between upper lip (index 13) and lower lip (index 14)
+                const upperLip = landmarks[13];
+                const lowerLip = landmarks[14];
+                
+                const mouthDistance = Math.hypot(upperLip.x - lowerLip.x, upperLip.y - lowerLip.y) * 100; // Scale the difference
+                
+                // Map distance to openness (0 to 1)
+                mouthOpenness = Math.min(1, Math.max(0, (mouthDistance - 2) / 8)); 
+                
+                if (mouthOpenness > 0.5) {
+                    expressionStatus.textContent = "Surprise/Open";
+                } else {
+                    expressionStatus.textContent = "Neutral";
+                }
+                
+                // 3. Update Face Center
+                // Use the midpoint between the nose (1) and chin (152) for a stable center
+                const chin = landmarks[152];
+                faceCenter.x = ((noseTip.x + chin.x) / 2 - 0.5) * -scale;
+                faceCenter.y = ((noseTip.y + chin.y) / 2 - 0.5) * -scale;
+                faceCenter.z = baseZ; 
+
+            } else {
+                faceStatus.textContent = "NOT FOUND";
+                currentExpression = 'Scatter';
+                mouthOpenness = 0;
+            }
+        }
+
+
+        // --- START APPLICATION ---
+        initThree();
+        setupFaceTracking();
+        animate();
+    </script>
+</body>
+</html>
